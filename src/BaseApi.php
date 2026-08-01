@@ -111,7 +111,14 @@ class BaseApi
         //  We need some static method that create a "PendingRequest" object without changing anything.
         $request = $this->applyRequestEncoding(Http::timeout($this->timeout));
 
-        return $request->{$requestMethod}($this->authUrl, $requestData);
+        //  Ohne Statuspruefung wird ein Fehler-Payload (429, 5xx, invalid_client)
+        //  als "Token" weiterverwendet und crasht erst spaeter als irrefuehrender
+        //  401 "Invalid credentials" beim eigentlichen API-Call (SUPSIGHUB-304).
+        $response = $request->{$requestMethod}($this->authUrl, $requestData);
+
+        $response->throw();
+
+        return $response;
     }
 
     protected function fetchBearerToken(array $requestData = [], string $requestMethod = 'post'): string
