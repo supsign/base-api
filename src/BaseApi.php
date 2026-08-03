@@ -40,6 +40,7 @@ class BaseApi
     protected int $tokenCacheLifetime = 60;             // in minutes
     protected string $tokenKey = 'access_token';
     protected string $tokenCache;
+    protected ?string $tokenRequestEncoding = null;     // null = wie $requestEncoding
     protected Response $tokenResponse;
     protected string $url;
     protected bool $useCache = false;
@@ -91,9 +92,14 @@ class BaseApi
         return $this;
     }
 
-    protected function applyRequestEncoding(PendingRequest $request): PendingRequest
+    /**
+     * $encoding erlaubt es, den Token-Call anders zu kodieren als die
+     * Daten-Calls. Sophos etwa verlangt die Credentials formkodiert, weist
+     * einen Daten-Call mit demselben Content-Type aber als 415 zurueck.
+     */
+    protected function applyRequestEncoding(PendingRequest $request, ?string $encoding = null): PendingRequest
     {
-        switch (strtolower($this->requestEncoding)) {
+        switch (strtolower($encoding ?? $this->requestEncoding ?? '')) {
             case 'asform':
             case 'form':
             case 'x-www-form-urlencoded':
@@ -143,9 +149,13 @@ class BaseApi
     }
 
     /**
-     * Ein 401 heisst, dass der ausgestellte Token nicht (mehr) greift. Ein
-     * Wiederholen mit demselben Authorization-Header waere zwecklos, deshalb
-     * wird der Token verworfen und der Call einmal neu aufgebaut.
+     * Ein 401 auf dem Daten-Call heisst, dass der ausgestellte Token nicht
+     * (mehr) greift. Ein Wiederholen mit demselben Authorization-Header waere
+     * zwecklos, deshalb wird der Token verworfen und der Call einmal neu
+     * aufgebaut. Kam der 401 dagegen vom Token-Endpoint selbst oder ist der
+     * Token statisch gesetzt, liegt gar kein geholter Token vor - dann stimmen
+     * die Credentials nicht und ein zweiter Versuch belastet nur den
+     * Auth-Endpoint.
      */
     protected function executeCall(): self
     {
@@ -156,7 +166,7 @@ class BaseApi
         try {
             return $this->sendRequest();
         } catch (RequestException $exception) {
-            if ($exception->response->status() !== 401 || !empty($this->bearerToken)) {
+            if ($exception->response->status() !== 401 || !$this->hasFetchedToken()) {
                 throw $exception;
             }
 
@@ -176,7 +186,8 @@ class BaseApi
         $this->tokenResponse = $this
             ->applyRetryPolicy(
                 $this->applyRequestEncoding(
-                    Http::connectTimeout($this->connectTimeout)->timeout($this->timeout)
+                    Http::connectTimeout($this->connectTimeout)->timeout($this->timeout),
+                    $this->tokenRequestEncoding,
                 )
             )
             ->{$requestMethod}($this->authUrl, $requestData);
@@ -300,6 +311,11 @@ class BaseApi
     protected function getTokenCacheKey(): string
     {
         return static::class.':'.$this->authUrl.':'.md5(serialize($this->requestData));
+    }
+
+    protected function hasFetchedToken(): bool
+    {
+        return isset($this->tokenResponse) || isset($this->tokenCache);
     }
 
     protected function isTransientError(Throwable $exception): bool
