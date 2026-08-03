@@ -40,6 +40,7 @@ class BaseApi
     protected int $tokenCacheLifetime = 60;             // in minutes
     protected string $tokenKey = 'access_token';
     protected string $tokenCache;
+    protected ?string $tokenRequestEncoding = null;     // null = wie $requestEncoding
     protected Response $tokenResponse;
     protected string $url;
     protected bool $useCache = false;
@@ -91,9 +92,14 @@ class BaseApi
         return $this;
     }
 
-    protected function applyRequestEncoding(PendingRequest $request): PendingRequest
+    /**
+     * $encoding erlaubt es, den Token-Call anders zu kodieren als die
+     * Daten-Calls. Sophos etwa verlangt die Credentials formkodiert, weist
+     * einen Daten-Call mit demselben Content-Type aber als 415 zurueck.
+     */
+    protected function applyRequestEncoding(PendingRequest $request, ?string $encoding = null): PendingRequest
     {
-        switch (strtolower($this->requestEncoding)) {
+        switch (strtolower($encoding ?? $this->requestEncoding ?? '')) {
             case 'asform':
             case 'form':
             case 'x-www-form-urlencoded':
@@ -176,7 +182,8 @@ class BaseApi
         $this->tokenResponse = $this
             ->applyRetryPolicy(
                 $this->applyRequestEncoding(
-                    Http::connectTimeout($this->connectTimeout)->timeout($this->timeout)
+                    Http::connectTimeout($this->connectTimeout)->timeout($this->timeout),
+                    $this->tokenRequestEncoding,
                 )
             )
             ->{$requestMethod}($this->authUrl, $requestData);
