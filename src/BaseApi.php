@@ -280,7 +280,7 @@ class BaseApi
         }
 
         if (ctype_digit($retryAfter)) {
-            return (int)$retryAfter * 1000;
+            return $retryAfter * 1000;
         }
 
         if (($retryAt = strtotime($retryAfter)) === false) {
@@ -294,7 +294,7 @@ class BaseApi
     {
         $delay = $this->getRetryAfterDelay($exception) ?? $this->retryBaseDelay * 2 ** ($attempt - 1);
 
-        return (int)min($delay, $this->retryMaxDelay);
+        return min($delay, $this->retryMaxDelay);
     }
 
     protected function getTokenCacheKey(): string
@@ -312,8 +312,7 @@ class BaseApi
             return false;
         }
 
-        return $exception->response->serverError()
-            || in_array($exception->response->status(), $this->retryStatusCodes);
+        return $exception->response->serverError() || in_array($exception->response->status(), $this->retryStatusCodes);
     }
 
     protected function loadResponseFromCache(): bool
