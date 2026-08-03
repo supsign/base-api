@@ -3,10 +3,13 @@
 namespace Supsign\Laravel;
 
 use Exception;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Throwable;
 
 class BaseApi
 {
@@ -29,6 +32,10 @@ class BaseApi
     protected bool|null|string $requestEncodingCache = false;
     protected string $requestMethod;
     protected array|object $response;
+    protected int $retryBaseDelay = 2000;               // in milliseconds
+    protected int $retryMaxDelay = 60000;               // in milliseconds
+    protected array $retryStatusCodes = [408, 425, 429];
+    protected int $retryTimes = 4;
     protected int $timeout = 30;                        // in seconds
     protected int $tokenCacheLifetime = 60;             // in minutes
     protected string $tokenKey = 'access_token';
@@ -97,6 +104,19 @@ class BaseApi
         }
     }
 
+    /**
+     * Ohne Retry wird jede sporadische 429/5xx-Antwort und jeder Verbindungs-
+     * abbruch sofort zur Exception und bricht den Aufrufer ab.
+     */
+    protected function applyRetryPolicy(PendingRequest $request): PendingRequest
+    {
+        return $request->retry(
+            $this->retryTimes,
+            fn (int $attempt, Throwable $exception): int => $this->getRetryDelay($attempt, $exception),
+            fn (Throwable $exception): bool => $this->isTransientError($exception),
+        );
+    }
+
     protected function cacheResponse(): self
     {
         if ($this->useCache && !empty($this->response)) {
@@ -122,18 +142,26 @@ class BaseApi
         return $this;
     }
 
+    /**
+     * Ein 401 heisst, dass der ausgestellte Token nicht (mehr) greift. Ein
+     * Wiederholen mit demselben Authorization-Header waere zwecklos, deshalb
+     * wird der Token verworfen und der Call einmal neu aufgebaut.
+     */
     protected function executeCall(): self
     {
         if ($this->loadResponseFromCache()) {
             return $this;
         }
 
-        return $this
-            ->makeRequest()
-            ->authenticateRequest()
-            ->setResponse(
-                $this->request->{$this->requestMethod}($this->getEndpoint(), $this->getRequestData())
-            );
+        try {
+            return $this->sendRequest();
+        } catch (RequestException $exception) {
+            if ($exception->response->status() !== 401 || !empty($this->bearerToken)) {
+                throw $exception;
+            }
+
+            return $this->forgetToken()->sendRequest();
+        }
     }
 
     protected function fetchBearerToken(array $requestData = [], string $requestMethod = 'post'): self
@@ -146,16 +174,33 @@ class BaseApi
         ], $requestData);
 
         $this->tokenResponse = $this
-            ->applyRequestEncoding(
-                Http::connectTimeout($this->connectTimeout)->timeout($this->timeout)
+            ->applyRetryPolicy(
+                $this->applyRequestEncoding(
+                    Http::connectTimeout($this->connectTimeout)->timeout($this->timeout)
+                )
             )
             ->{$requestMethod}($this->authUrl, $requestData);
 
         return $this->checkResponse($this->tokenResponse);
     }
 
+    protected function forgetToken(): self
+    {
+        if ($this->useTokenCache) {
+            Cache::forget($this->getTokenCacheKey());
+        }
+
+        unset($this->tokenCache, $this->tokenResponse);
+
+        return $this;
+    }
+
     protected function getBearerToken(): string
     {
+        if (!empty($this->bearerToken)) {
+            return $this->bearerToken;
+        }
+
         if ($this->loadTokenFromCache()) {
             return $this->tokenCache;
         }
@@ -164,7 +209,11 @@ class BaseApi
             $this->fetchBearerToken();
         }
 
-        $this->cacheToken($token = $this->tokenResponse->json($this->tokenKey));
+        if (empty($token = $this->tokenResponse->json($this->tokenKey))) {
+            throw new Exception('token response did not contain "'.$this->tokenKey.'": '.substr($this->tokenResponse->body(), 0, 500));
+        }
+
+        $this->cacheToken($token);
 
         return $token;
     }
@@ -216,9 +265,55 @@ class BaseApi
         return $this->response;
     }
 
+    /**
+     * Der Retry-After-Header kommt je nach Anbieter als Sekundenzahl oder als
+     * HTTP-Datum. Ohne Header wird exponentiell zurueckgewichen.
+     */
+    protected function getRetryAfterDelay(Throwable $exception): ?int
+    {
+        if (!$exception instanceof RequestException) {
+            return null;
+        }
+
+        if (($retryAfter = trim($exception->response->header('Retry-After'))) === '') {
+            return null;
+        }
+
+        if (ctype_digit($retryAfter)) {
+            return (int)$retryAfter * 1000;
+        }
+
+        if (($retryAt = strtotime($retryAfter)) === false) {
+            return null;
+        }
+
+        return max(0, $retryAt - time()) * 1000;
+    }
+
+    protected function getRetryDelay(int $attempt, Throwable $exception): int
+    {
+        $delay = $this->getRetryAfterDelay($exception) ?? $this->retryBaseDelay * 2 ** ($attempt - 1);
+
+        return (int)min($delay, $this->retryMaxDelay);
+    }
+
     protected function getTokenCacheKey(): string
     {
         return static::class.':'.$this->authUrl.':'.md5(serialize($this->requestData));
+    }
+
+    protected function isTransientError(Throwable $exception): bool
+    {
+        if ($exception instanceof ConnectionException) {
+            return true;
+        }
+
+        if (!$exception instanceof RequestException) {
+            return false;
+        }
+
+        return $exception->response->serverError()
+            || in_array($exception->response->status(), $this->retryStatusCodes);
     }
 
     protected function loadResponseFromCache(): bool
@@ -251,14 +346,26 @@ class BaseApi
 
     protected function makeRequest(): self
     {
-        $this->request = $this->applyRequestEncoding(
-            Http::baseUrl($this->baseUrl)
-                ->connectTimeout($this->connectTimeout)
-                ->timeout($this->timeout)
-                ->withHeaders($this->getHeaders())
+        $this->request = $this->applyRetryPolicy(
+            $this->applyRequestEncoding(
+                Http::baseUrl($this->baseUrl)
+                    ->connectTimeout($this->connectTimeout)
+                    ->timeout($this->timeout)
+                    ->withHeaders($this->getHeaders())
+            )
         );
 
         return $this;
+    }
+
+    protected function sendRequest(): self
+    {
+        return $this
+            ->makeRequest()
+            ->authenticateRequest()
+            ->setResponse(
+                $this->request->{$this->requestMethod}($this->getEndpoint(), $this->getRequestData())
+            );
     }
 
     protected function setEndpoint(string $endpoint): self
