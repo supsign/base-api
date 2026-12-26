@@ -3,6 +3,7 @@
 namespace Supsign\Laravel;
 
 use Exception;
+use GuzzleHttp\Exception\ConnectException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\RequestException;
@@ -13,6 +14,7 @@ use Throwable;
 
 class BaseApi
 {
+    protected const IDEMPOTENT_METHODS = ['delete', 'get', 'head', 'options', 'put'];
     protected const REQUEST_METHODS = ['delete', 'get', 'patch', 'post', 'put'];
 
     protected string $authMethod = 'token';
@@ -113,13 +115,18 @@ class BaseApi
     /**
      * Ohne Retry wird jede sporadische 429/5xx-Antwort und jeder Verbindungs-
      * abbruch sofort zur Exception und bricht den Aufrufer ab.
+     *
+     * $replayable erlaubt den Retry auch dort, wo die Methode nicht idempotent
+     * ist, der Request aber nichts anlegt (Token-Call). Laravel reicht die
+     * Methode erst ab 12.x an den Callback, davor gilt die des letzten makeCall().
      */
-    protected function applyRetryPolicy(PendingRequest $request): PendingRequest
+    protected function applyRetryPolicy(PendingRequest $request, bool $replayable = false): PendingRequest
     {
         return $request->retry(
             $this->retryTimes,
             fn (int $attempt, Throwable $exception): int => $this->getRetryDelay($attempt, $exception),
-            fn (Throwable $exception): bool => $this->isTransientError($exception),
+            fn (Throwable $exception, PendingRequest $request, ?string $method = null): bool => $this->isTransientError($exception)
+                && ($replayable || $this->isIdempotent($method ?? $this->requestMethod ?? '') || $this->isUnprocessed($exception)),
         );
     }
 
@@ -188,7 +195,8 @@ class BaseApi
                 $this->applyRequestEncoding(
                     Http::connectTimeout($this->connectTimeout)->timeout($this->timeout),
                     $this->tokenRequestEncoding,
-                )
+                ),
+                true,
             )
             ->{$requestMethod}($this->authUrl, $requestData);
 
@@ -318,6 +326,11 @@ class BaseApi
         return isset($this->tokenResponse) || isset($this->tokenCache);
     }
 
+    protected function isIdempotent(string $method): bool
+    {
+        return in_array(strtolower($method), self::IDEMPOTENT_METHODS);
+    }
+
     protected function isTransientError(Throwable $exception): bool
     {
         if ($exception instanceof ConnectionException) {
@@ -329,6 +342,26 @@ class BaseApi
         }
 
         return $exception->response->serverError() || in_array($exception->response->status(), $this->retryStatusCodes);
+    }
+
+    /**
+     * Ein POST oder PATCH darf nur wiederholt werden, wenn sicher nichts
+     * angekommen ist. Nach einem Lese-Timeout oder einer 5xx-Antwort kann der
+     * Server ihn schon verarbeitet haben, ein zweiter Versuch legt dann doppelt
+     * an (doppelte SMS, doppelte Mail). Sicher ist: Der Verbindungsaufbau ist
+     * gescheitert, bevor ein Byte des Requests rausging (cURL meldet dann
+     * request_size 0), oder der Server lehnt mit einem Status aus
+     * $retryStatusCodes ausdruecklich ab.
+     */
+    protected function isUnprocessed(Throwable $exception): bool
+    {
+        if ($exception instanceof RequestException) {
+            return in_array($exception->response->status(), $this->retryStatusCodes);
+        }
+
+        $previous = $exception->getPrevious();
+
+        return $previous instanceof ConnectException && ($previous->getHandlerContext()['request_size'] ?? null) === 0;
     }
 
     protected function loadResponseFromCache(): bool
